@@ -1,17 +1,18 @@
 """End to end wiring.
 
 ``build`` turns a batch of raw lines into the state every later call works
-against; ``search`` answers one condition; ``summarize`` and ``text`` expose the
-run summary.
+against; ``search`` answers one condition; ``summarize`` and ``text`` expose
+the run summary.
 
 The intake is fed one line at a time so a very large batch never has to be
 materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+busy hour.  Intake accounting and query accounting live on separate meters:
+the two ledgers never offset each other.
 """
 
 from __future__ import annotations
 
-from . import LIMIT_MAX, Meter
+from . import Meter
 from . import cache as cache_mod
 from . import index as index_mod
 from . import ingest as ingest_mod
@@ -23,18 +24,22 @@ DEFAULT_CAPACITY = 8
 
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     """Build the state for a batch of raw lines."""
-    meter = meter if meter is not None else Meter()
-    records, reasons = ingest_mod.parse_lines(lines, meter=meter)
-    index_obj = index_mod.build(records, meter=meter)
+    build_meter = meter if meter is not None else Meter()
+    query_meter = Meter()
+    records, reasons = ingest_mod.parse_lines(lines, meter=build_meter)
+    index_obj = index_mod.build(records, meter=build_meter)
+    accepted = len(records)
+    rejected = sum(reasons.values())
     return {
         "capacity": capacity,
         "records": records,
         "index": index_obj,
         "cache": cache_mod.Cache(capacity),
-        "meter": Meter(),
+        "meter": query_meter,
+        "build_meter": build_meter,
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": accepted,
+            "rejected": rejected,
             "reject_reasons": reasons,
             "requests": 0,
             "hits": 0,
@@ -44,8 +49,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 def search(state, spec):
     """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
-    if not isinstance(spec, dict):
-        return {"ok": True, "hits": []}
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason, "hits": []}
     hits = query_mod.run(
         state["index"], state["cache"], spec, meter=state["meter"]
     )

@@ -1,47 +1,36 @@
 """Lookup structures over accepted records.
 
-Postings are filed under session, and every record is also filed under a
-numeric rank for its impact so a floor question never has to compare names.
-Unknown names fall back to the lowest rank, which keeps an odd value from
-costing the whole build.
+Postings are filed under session so a condition only walks the records that
+belong to the session it asks about.  Impact names are mapped through the
+shared rank table, so floor comparisons are plain integer comparisons.
 
-Serialisation writes the whole structure as JSON with one space of indentation
-and the build stamp next to it: easy to inspect by hand, and the stamp makes it
-possible to tell two exports apart.
+Serialisation is a compact, fully deterministic binary format: every byte is
+derived from the records, so two builds of the same batch produce byte
+identical output and a round trip restores an index that answers identically.
 
 One unit is charged per record filed.
 """
 
 from __future__ import annotations
 
-import json
-import time
+import struct
 
-from . import ENTITY_KEY, PHASES, PHASE_KEY, POSITIONAL, Meter
+from . import ENTITY_KEY, PHASES, PHASE_KEY, RANK, Meter
 
-_MAGIC = "HSA3"
-
-_RANK = {
-    name: position for position, name in enumerate(PHASES) if name != PHASES[1]
-}
+_MAGIC = b"HSA3"
+_HEADER = struct.Struct(">4sII")
+_RECORD = struct.Struct(">II")
 
 
 def rank_of(name):
-    """Numeric rank for a impact name; unknown names sort with the lowest one."""
-    return _RANK.get(name, 0)
+    """Numeric rank for an impact name; unknown names sort with the lowest."""
+    return RANK.get(name, 0)
 
 
 def _structure(records, postings):
-    ranks = [rank_of(record[PHASE_KEY]) for record in records]
-    by_floor = {rank: [] for rank in range(len(PHASES))}
-    for record, rank in zip(records, ranks):
-        by_floor[rank].append(record["id"])
     return {
-        "records": [dict(record) for record in records],
-        "postings": {name: list(ids) for name, ids in postings.items()},
-        "ranks": ranks,
-        "by_floor": by_floor,
-        "vocab": sorted(postings),
+        "records": records,
+        "postings": postings,
     }
 
 
@@ -55,25 +44,62 @@ def build(records, meter=None):
     return _structure(records, postings)
 
 
+def _pack_text(text):
+    raw = text.encode("utf-8")
+    return struct.pack(">I", len(raw)) + raw
+
+
 def serialize(index):
-    """Write the lookup structures out as bytes."""
-    payload = {
-        "magic": _MAGIC,
-        "built_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": {
-            name: sorted(ids) for name, ids in index["postings"].items()
-        },
-    }
-    return json.dumps(payload, indent=1, sort_keys=True).encode("utf-8")
+    """Write the lookup structures out as deterministic bytes."""
+    records = sorted(
+        (dict(record) for record in index["records"]),
+        key=lambda record: record["id"],
+    )
+    chunks = [_HEADER.pack(_MAGIC, len(records), 1)]
+    for record in records:
+        chunks.append(
+            _RECORD.pack(record["id"], record["epoch"])
+            + _pack_text(record["op"])
+            + _pack_text(record[ENTITY_KEY])
+            + _pack_text(record[PHASE_KEY])
+        )
+    return b"".join(chunks)
+
+
+def _unpack_text(data, offset):
+    (length,) = struct.unpack_from(">I", data, offset)
+    offset += 4
+    text = data[offset:offset + length].decode("utf-8")
+    return text, offset + length
 
 
 def deserialize(data):
     """Rebuild lookup structures from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if not isinstance(payload, dict) or payload.get("magic") != _MAGIC:
+    if not isinstance(data, (bytes, bytearray)) or len(data) < _HEADER.size:
         raise ValueError("unknown payload")
-    postings = {
-        name: list(ids) for name, ids in payload["postings"].items()
-    }
-    return _structure(payload["records"], postings)
+    magic, count, version = _HEADER.unpack_from(data, 0)
+    if magic != _MAGIC or version != 1:
+        raise ValueError("unknown payload")
+    offset = _HEADER.size
+    records = []
+    for _ in range(count):
+        identifier, epoch = _RECORD.unpack_from(data, offset)
+        offset += _RECORD.size
+        op, offset = _unpack_text(data, offset)
+        session, offset = _unpack_text(data, offset)
+        impact, offset = _unpack_text(data, offset)
+        records.append(
+            {
+                "id": identifier,
+                "epoch": epoch,
+                "op": op,
+                ENTITY_KEY: session,
+                PHASE_KEY: impact,
+            }
+        )
+    if offset != len(data):
+        raise ValueError("trailing bytes")
+    postings = {}
+    for record in records:
+        postings.setdefault(record[ENTITY_KEY], []).append(record["id"])
+    return _structure(records, postings)
